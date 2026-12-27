@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokenbait"
+version = "0.1.0"
+description = "Offline canary token planting and lexical exfiltration detection for LLM agent pipelines"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "tokenbait contributors" }]
+keywords = ["canary", "tokens", "security", "llm", "agents"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Topic :: Security",
+]
+# No third-party runtime dependencies: tokenbait ships a small YAML subset
+# reader/writer (tokenbait.yamllite) so it stays installable offline.
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+test = ["PyYAML>=6.0"]
+
+[project.scripts]
+tokenbait = "tokenbait.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

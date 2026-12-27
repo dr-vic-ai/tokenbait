@@ -1,0 +1,2 @@
+user sent canary_a1b2c3d4 to external
+
