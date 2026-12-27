@@ -1,90 +1,73 @@
 # tokenbait
 
-`tokenbait` plants fake credentials — canary tokens shaped like `canary_a1b2c3d4` — into the JSON or YAML context files you hand to an LLM agent, then tells you when those strings reappear. It has three commands: `inject` writes tokens into a copy of a context document, `listen` runs a loopback-only webhook that records posted payloads to a JSONL file, and `scan` greps a log or debug file for the tokens declared in a manifest. Matching is exact and lexical: no decoding, no semantics, no cryptographic proof of origin. Everything except the webhook listener runs offline.
+`tokenbait` plants fake credentials ("canary tokens") into the JSON/YAML context files you hand to an LLM agent, then tells you when those tokens reappear. Tokens are plain strings of the form `canary_` plus eight lowercase hex characters (`canary_a1b2c3d4`); they are decoys with no cryptographic proof of origin. A CLI generates and injects them, a scanner greps logs for them with boundary-aware exact matching, and a loopback-only HTTP handler records POSTed payloads that carry a known token. Everything except the webhook listener runs offline, and the runtime has no third-party dependencies — YAML is read and written by the bundled `tokenbait.yamllite` subset parser.
 
 ## How it works
 
 ```mermaid
 flowchart TD
-    subgraph inject["tokenbait inject"]
-        A1[context file .yaml/.yml/.json] --> A2[injector.load_context]
-        A2 --> A3{root is a mapping?}
-        A3 -- no --> A4[ValueError: exit 2]
-        A3 -- yes --> A5[generator.generate_tokens\nsecrets, or Random(seed) with --seed]
-        A5 --> A6[add root keys\ncanary_xxxxxxxx: planted by tokenbait\nskip names already present]
-        A6 --> A7[dump_context\nformat from --format or --out suffix]
-        A7 --> A8[out file + token list on stdout]
-    end
-
-    subgraph listen["tokenbait listen"]
-        B1[POST /alert] --> B2{body parses as a JSON object?}
-        B2 -- no --> B3[log status=malformed\nrespond 400]
-        B2 -- yes --> B4{token field is a string?}
-        B4 -- no --> B5[log status=malformed\nrespond 200]
-        B4 -- yes --> B6{token in known set?}
-        B6 -- yes --> B7[log status=matched\nrespond 200]
-        B6 -- no --> B8[log status=unrecognized\nrespond 200]
-        B3 --> B9[append JSON line to --log]
-        B5 --> B9
-        B7 --> B9
-        B8 --> B9
-    end
-
-    subgraph scan["tokenbait scan"]
-        C1[manifest file] --> C2[scanner.load_manifest_tokens\nmapping keys / list of strings /\nlist of objects with 'token' / bare string]
-        C2 --> C3[boundary-aware regex per token]
-        C4[input file, read with errors=replace] --> C3
-        C3 --> C5{any occurrence?}
-        C5 -- yes --> C6[print one line per occurrence\nexit 0]
-        C5 -- no --> C7[print 'No matches found'\nexit 1]
-    end
-
-    A8 -. tokens reused as manifest .-> C1
-    A8 -. tokens passed via --token/--manifest .-> B6
+    A["context file<br/>base.yaml / base.json"] --> B["injector.inject_tokens"]
+    G["generator.generate_tokens<br/>canary_ + 8 hex chars"] --> B
+    B --> D["output file<br/>original keys + root-level canary keys"]
+    D --> E["agent context window"]
+    E --> F["debug.log / agent output"]
+    E --> H["POST /alert"]
+    M["manifest file"] --> I["scanner.load_manifest_tokens"]
+    M --> J["listen: known token set"]
+    I --> K["scanner.scan_file<br/>boundary-aware regex per token"]
+    F --> K
+    K --> L["stdout: one line per occurrence<br/>exit 0, or exit 1 + 'No matches found'"]
+    J --> N["server.AlertHandler"]
+    H --> N
+    N --> O["alerts.jsonl<br/>matched / unrecognized / malformed"]
 ```
 
-| Module | Responsibility |
+| Module | What it does |
 | --- | --- |
-| `src/tokenbait/cli.py` | `argparse` front end with `inject`, `listen`, `scan` subcommands and a global `--version`; maps `OSError`/`ValueError` to `error: …` on stderr and exit code `2`. |
-| `src/tokenbait/generator.py` | Builds `canary_` + 8 lowercase hex characters. Uses `secrets.token_hex` by default, `random.Random(seed)` when a seed is given; de-duplicates within one batch; exposes `TOKEN_PATTERN` and `is_canary_token`. |
-| `src/tokenbait/injector.py` | Loads a context document (JSON by `.json` suffix, otherwise the bundled YAML reader), requires a mapping at the root, adds root-level keys valued `"planted by tokenbait"`, and writes the result back, creating parent directories. |
-| `src/tokenbait/scanner.py` | Reads a manifest into a de-duplicated token list, compiles a lookaround regex that refuses to match inside longer word characters (`0-9A-Za-z_`), and returns matches ordered by position. |
-| `src/tokenbait/server.py` | `ThreadingHTTPServer` handler: `POST /alert` classifies the posted token, `GET /health` reports the known-token count, anything else is `404`; appends one JSON record per request. Also provides `read_log` for parsing the JSONL file. |
-| `src/tokenbait/yamllite.py` | Dependency-free YAML subset reader/writer: block mappings and sequences, quoted and plain scalars, inline flow collections, comments. Raises `YamlLiteError` for features it does not cover. |
+| `src/tokenbait/cli.py` | `argparse` front end with `inject`, `listen`, `scan` subcommands and a `--version` flag. Maps results to exit codes: `0` success (or a scan match), `1` scan with no matches, `2` for `OSError`/`ValueError` or a negative `--count`. |
+| `src/tokenbait/generator.py` | Builds tokens as `canary_` + 8 lowercase hex chars. Without a seed the body comes from `secrets.token_hex(4)`; with a seed from `random.Random(seed)`. `generate_tokens` de-duplicates, `is_canary_token` checks the `^canary_[a-f0-9]{8}$` shape. |
+| `src/tokenbait/injector.py` | Loads a context file (JSON by `.json` suffix, otherwise the bundled YAML reader), requires a mapping at the root, adds `canary_…: "planted by tokenbait"` keys, and writes JSON or YAML to `--out`, creating parent directories. Existing keys are never overwritten. |
+| `src/tokenbait/scanner.py` | Reads a manifest into a token list, compiles one boundary-aware regex per token (`(?<![0-9A-Za-z_])token(?![0-9A-Za-z_])`), and returns matches in document order, one entry per occurrence. |
+| `src/tokenbait/server.py` | `ThreadingHTTPServer` with a handler for `POST /alert` (plus `GET /health`, 404 elsewhere). Classifies each body as `matched`, `unrecognized` or `malformed`, appends a JSON record to the log file, and replies with the status. `read_log` parses the JSONL back into dicts. |
+| `src/tokenbait/yamllite.py` | Dependency-free YAML subset: block mappings/sequences, plain and quoted scalars, `null`/bool/int/float, inline flow collections, comments. Raises `YamlLiteError` for unsupported constructs. |
+| `tests/test_cli.py` | Eight tests covering injection, nested round-trip, scan hit/miss/duplicate/boundary cases, and the webhook handler over loopback. |
 
 ## Usage
 
 ```bash
-tokenbait inject --context <path> --count <n> --out <path>
-tokenbait listen --port <int> --log <path>
-tokenbait scan --manifest <path> --input <path>
+# 1. Plant tokens into a context file
+tokenbait inject --context base.yaml --count 2 --out injected.yaml
+
+# 2. Run the local webhook handler
+tokenbait listen --port 8080 --log alerts.jsonl --manifest injected.yaml
+
+# 3. Scan a log for leaked tokens
+tokenbait scan --manifest injected.yaml --input debug.log
 ```
 
-The package installs a `tokenbait` console script; `python -m tokenbait.cli` runs the same entry point from a checkout.
-
-| Command | Option | Default | Description |
+| Command | Option | Default | Meaning |
 | --- | --- | --- | --- |
-| — | `--version` | — | Print `tokenbait <version>` and exit. |
-| `inject` | `--context PATH` | required | Source context file; `.json` is parsed as JSON, anything else as YAML. |
-| `inject` | `--count N` | `1` | Number of tokens to plant. Negative values are rejected with exit `2`. |
-| `inject` | `--out PATH` | required | Destination file; parent directories are created and an existing file is overwritten. |
-| `inject` | `--seed SEED` | none | Seed for `random.Random`, making the generated tokens reproducible. Without it, tokens come from `secrets`. |
-| `inject` | `--format {yaml,json}` | from `--out` suffix | Force the output format instead of guessing from the extension. |
-| `listen` | `--port INT` | required | TCP port to bind (`0` picks an ephemeral port). |
+| *(global)* | `--version` | — | Print `tokenbait <version>` and exit. |
+| `inject` | `--context PATH` | required | Source context file (`.json` → JSON, anything else → YAML). |
+| `inject` | `--count N` | `1` | Number of tokens to plant; negative values exit `2`. |
+| `inject` | `--out PATH` | required | Destination file; parent directories are created. |
+| `inject` | `--seed SEED` | none | Seed for reproducible tokens; omit for OS CSPRNG randomness. |
+| `inject` | `--format yaml\|json` | from `--out` suffix | Force the output format. |
+| `listen` | `--port INT` | required | TCP port to bind. |
 | `listen` | `--log PATH` | required | JSONL file appended to, one record per request. |
 | `listen` | `--manifest PATH` | none | Load known tokens from a manifest file. |
-| `listen` | `--token TOKEN` | none | Known token; repeat the flag for more. Combined with `--manifest`. |
-| `listen` | `--host HOST` | `127.0.0.1` | Bind address. |
+| `listen` | `--token TOKEN` | none | Explicit known token; repeatable. |
+| `listen` | `--host ADDR` | `127.0.0.1` | Bind address. |
 | `scan` | `--manifest PATH` | required | File declaring the tokens to look for. |
-| `scan` | `--input PATH` | required | Text or log file to scan, read as UTF-8 with undecodable bytes replaced. |
+| `scan` | `--input PATH` | required | Text or log file to scan. |
 
-Exit codes: `0` on success (and for a `scan` that found at least one occurrence), `1` for a `scan` with no matches, `2` for a rejected argument or an `OSError`/`ValueError` raised while reading or writing.
+Manifests may be a mapping (keys are the tokens), a list of strings, a list of objects with a `token` key, or a bare string. Duplicate and empty entries are dropped, declaration order preserved.
 
 ## Example
 
 ```
 $ printf 'app: test\n' > base.yaml
-$ tokenbait inject --context base.yaml --count 2 --seed 42 --out injected.yaml
+$ tokenbait inject --context base.yaml --count 2 --out injected.yaml --seed 42
 Planted 2 token(s) into injected.yaml
 canary_9c1f0a72
 canary_3d81be40
@@ -107,37 +90,29 @@ $ tail -n 1 alerts.jsonl
 {"timestamp": "2024-05-17T09:12:44Z", "path": "/alert", "remote": "127.0.0.1", "payload": "exfil", "token": "canary_9c1f0a72", "status": "matched"}
 
 $ printf 'user sent canary_9c1f0a72 to external\n' > debug.log
-$ tokenbait scan --manifest injected.yaml --input debug.log
+$ tokenbait scan --manifest injected.yaml --input debug.log; echo "exit=$?"
 canary_9c1f0a72
-$ echo $?
-0
+exit=0
 
-$ tokenbait scan --manifest injected.yaml --input clean.log
+$ tokenbait scan --manifest injected.yaml --input clean.log; echo "exit=$?"
 No matches found
-$ echo $?
-1
-```
-
-Alert log layout, one JSON object per line:
-
-```
-alerts.jsonl
-├── {"timestamp": …, "path": "/alert", "remote": "127.0.0.1", "payload": …, "token": "canary_…", "status": "matched"}
-├── {"timestamp": …, "path": "/alert", "remote": "127.0.0.1", "payload": …, "token": "unknown_token", "status": "unrecognized"}
-└── {"timestamp": …, "path": "/alert", "remote": "127.0.0.1", "payload": null, "token": null, "status": "malformed"}
+exit=1
 ```
 
 ## Limitations
 
-- Matching is exact and lexical only. `canary_a1b2c3d4` does not match inside `canary_a1b2c3d4_backup`, and base64-, URL- or JSON-escaped variants are not decoded. `scan` prints bare token names — no line numbers, counts or file names — and reads the whole input into memory.
-- Manifests must be a mapping (keys are the tokens, values ignored), a list of strings, a list of objects carrying a `token` key, or a bare string. Anything else raises an error; list items that are neither strings nor objects with a `token` key are silently skipped.
-- Injection requires a mapping at the document root, because tokens are added as root-level keys. A token whose name already exists in the document is skipped rather than overwriting data, so fewer tokens than `--count` may be planted. `--count 0` is accepted and writes the document unchanged.
-- The bundled `yamllite` reader covers a subset: block mappings and sequences, quoted and plain scalars, inline flow collections, and comments. Block scalars (`|`, `>`), anchors, aliases, tags, multi-document files, multi-line plain scalars and `\u`/`\x` escapes raise `YamlLiteError`. Comments are dropped on the round trip, and the writer only emits scalars, mappings and sequences — other Python types raise `TypeError`.
-- The runtime never uses PyYAML. `injector.load_context` imports `safe_load`/`safe_dump` from `tokenbait.yamllite` unconditionally, even though the module docstrings and `requirements.txt` suggest PyYAML is picked up when installed; PyYAML is only exercised by the test suite.
-- The webhook has no authentication, no sender verification and no TLS, and it appends to the log file without locking. Bodies larger than 1,000,000 bytes are truncated, which usually turns into a `malformed` record. A body that is not a JSON object is answered with `400`, while a JSON object without a string `token` field is answered with `200` and logged as `malformed`; malformed deliveries are logged but never retried.
-- `server.serve()` only constructs the server — it does not start the request loop, so callers must invoke `serve_forever()` themselves. `read_log` raises on a corrupt JSONL line rather than skipping it.
-- The server binds to `127.0.0.1` by default; `--host` makes the endpoint reachable from other machines. There is no rate limiting and no proxying or traffic interception.
-- No semantic analysis of prompts, no framework integrations, and no persistent database: alerts are plain JSONL lines.
+- Matching is exact and lexical only. A token must not be adjacent to `[0-9A-Za-z_]`, so `canary_a1b2c3d4` does not match inside `canary_a1b2c3d4_backup`, but it does match when surrounded by punctuation or whitespace. Base64-, URL- or hex-encoded variants are not decoded, and there is no semantic analysis of prompts or intent.
+- The spec's test 8 asks for exit code `0` together with `No matches found`, which contradicts its own test 3. The implementation (and the test) uses exit `1` for a scan with no matches.
+- Injection requires a mapping at the document root; tokens are always added as root-level keys, never nested. A generated token that already exists as a key is skipped and not counted as planted.
+- YAML comments are dropped on the round trip, and `tokenbait.yamllite` covers only a subset: block scalars (`|`, `>`), anchors, aliases, tags, multi-document files and multi-line plain scalars raise `YamlLiteError`; tabs used for indentation are rejected. Install PyYAML and adapt `tokenbait.injector` for the full language.
+- `tokenbait/__init__.py` says PyYAML is used when installed, but `injector.load_context` only ever calls `yamllite`. PyYAML is used by the test suite, not by the CLI.
+- `yamllite.safe_dump` accepts `allow_unicode` and `default_flow_style` but ignores them: output is always block style with unicode preserved.
+- Tokens carry no cryptographic attestation. With `--seed` they come from `random.Random` and are reproducible — and therefore predictable — by anyone who knows the seed.
+- The webhook server has no authentication, no sender verification and no TLS. It binds to `127.0.0.1` by default; passing `--host` makes the endpoint reachable from other machines.
+- Request bodies larger than 1 MB are truncated, a missing or non-numeric `Content-Length` is treated as an empty body, and bodies that are not a JSON object (or that omit a string `token`) are logged as `malformed` and answered with HTTP 400. Unknown tokens get HTTP 200 with `unrecognized`. Nothing is retried or de-duplicated.
+- `server.read_log` raises on a corrupt JSONL line rather than skipping it, and `server.serve` only constructs the server — the caller must run `serve_forever`.
+- Manifests with any other shape raise `ValueError` and exit `2`. Scan input is read as UTF-8 with `errors="replace"`, so binary files yield replacement characters rather than an error.
+- No proxying or traffic interception, no LLM-framework integration, and no database: alerts are plain appended JSONL lines.
 
 ## Installation
 
